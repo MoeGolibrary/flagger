@@ -18,12 +18,16 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"go.uber.org/zap/zapcore"
+	"slices"
 	"time"
 
+	"go.uber.org/zap/zapcore"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 
@@ -132,82 +136,63 @@ func (c *Controller) revertMesh(r *flaggerv1.Canary) error {
 	return nil
 }
 
-// hasFinalizer evaluates the finalizers of a given canary for for existence of a provide finalizer string.
-// It returns a boolean, true if the finalizer is found false otherwise.
 func hasFinalizer(canary *flaggerv1.Canary) bool {
-	for _, f := range canary.ObjectMeta.Finalizers {
-		if f == finalizer {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(canary.Finalizers, finalizer)
 }
 
-// addFinalizer adds a provided finalizer (if it already doesn't exist) to the specified canary resource.
-// If failures occur the error will be returned otherwise the action is deemed successful
-// and error will be nil.
 func (c *Controller) addFinalizer(canary *flaggerv1.Canary) error {
-	firstTry := true
-	name, ns := canary.GetName(), canary.GetNamespace()
-	err := retry.RetryOnConflict(retry.DefaultBackoff, func() (err error) {
-		if !firstTry {
-			canary, err = c.flaggerClient.FlaggerV1beta1().Canaries(ns).Get(context.TODO(), name, metav1.GetOptions{})
-			if err != nil {
-				return fmt.Errorf("canary %s.%s get query failed: %w", name, ns, err)
-			}
-		}
-		firstTry = false
-
-		cCopy := canary.DeepCopy()
-		if !hasFinalizer(cCopy) {
-			cCopy.ObjectMeta.Finalizers = append(cCopy.ObjectMeta.Finalizers, finalizer)
-			_, err = c.flaggerClient.FlaggerV1beta1().Canaries(canary.Namespace).Update(context.TODO(), cCopy, metav1.UpdateOptions{})
-		}
-
-		return
-	})
-
-	if err != nil {
-		return fmt.Errorf("failed after retries: %w", err)
-	}
-	return nil
+	return c.setFinalizer(canary, true)
 }
 
-// removeFinalizer removes a provided finalizer to the specified canary resource.
-// If failures occur the error will be returned otherwise the action is deemed successful
-// and error will be nil.
 func (c *Controller) removeFinalizer(canary *flaggerv1.Canary) error {
-	firstTry := true
-	name, ns := canary.GetName(), canary.GetNamespace()
-	err := retry.RetryOnConflict(retry.DefaultBackoff, func() (err error) {
-		if !firstTry {
-			canary, err = c.flaggerClient.FlaggerV1beta1().Canaries(ns).Get(context.TODO(), name, metav1.GetOptions{})
+	return c.setFinalizer(canary, false)
+}
+
+// setFinalizer avoids round-tripping the typed spec, which can drop explicit
+// false values and introduce defaults on fields owned by other controllers.
+func (c *Controller) setFinalizer(canary *flaggerv1.Canary, present bool) error {
+	client := c.flaggerClient.FlaggerV1beta1().Canaries(canary.Namespace)
+	current := canary
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		if current == nil {
+			latest, err := client.Get(context.TODO(), canary.Name, metav1.GetOptions{})
 			if err != nil {
-				return fmt.Errorf("canary %s.%s get query failed: %w", name, ns, err)
+				return err
 			}
-		}
-
-		cCopy := canary.DeepCopy()
-
-		nfs := make([]string, 0, len(cCopy.ObjectMeta.Finalizers))
-		for _, item := range cCopy.ObjectMeta.Finalizers {
-			if item != finalizer {
-				nfs = append(nfs, item)
+			// Leave a replacement object or a changed policy to its own reconciliation.
+			if latest.UID != canary.UID || latest.Spec.RevertOnDeletion != canary.Spec.RevertOnDeletion {
+				return nil
 			}
+			current = latest
+		}
+		if hasFinalizer(current) == present || (present && current.DeletionTimestamp != nil) {
+			return nil
 		}
 
-		if len(nfs) == 0 {
-			nfs = nil
+		finalizers := slices.Clone(current.Finalizers)
+		if present {
+			finalizers = append(finalizers, finalizer)
+		} else {
+			finalizers = slices.DeleteFunc(finalizers, func(f string) bool { return f == finalizer })
 		}
 
-		cCopy.ObjectMeta.Finalizers = nfs
-		_, err = c.flaggerClient.FlaggerV1beta1().Canaries(canary.Namespace).Update(context.TODO(), cCopy, metav1.UpdateOptions{})
-		firstTry = false
-		return
+		// A merge patch replaces the whole array. Guard it with the version
+		// used to build it and refresh the list on conflict.
+		patch, err := json.Marshal(map[string]any{
+			"metadata": map[string]any{
+				"resourceVersion": current.ResourceVersion,
+				"finalizers":      finalizers,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		_, err = client.Patch(context.TODO(), canary.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+		current = nil
+		return err
 	})
-
 	if err != nil {
-		return fmt.Errorf("failed after retries: %w", err)
+		return fmt.Errorf("patch finalizers for canary %s.%s: %w", canary.Name, canary.Namespace, err)
 	}
 	return nil
 }
