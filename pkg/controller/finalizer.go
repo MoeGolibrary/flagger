@@ -18,12 +18,14 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go.uber.org/zap/zapcore"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
 
@@ -161,7 +163,7 @@ func (c *Controller) addFinalizer(canary *flaggerv1.Canary) error {
 		cCopy := canary.DeepCopy()
 		if !hasFinalizer(cCopy) {
 			cCopy.ObjectMeta.Finalizers = append(cCopy.ObjectMeta.Finalizers, finalizer)
-			_, err = c.flaggerClient.FlaggerV1beta1().Canaries(canary.Namespace).Update(context.TODO(), cCopy, metav1.UpdateOptions{})
+			err = c.patchFinalizers(cCopy)
 		}
 
 		return
@@ -196,12 +198,8 @@ func (c *Controller) removeFinalizer(canary *flaggerv1.Canary) error {
 			}
 		}
 
-		if len(nfs) == 0 {
-			nfs = nil
-		}
-
 		cCopy.ObjectMeta.Finalizers = nfs
-		_, err = c.flaggerClient.FlaggerV1beta1().Canaries(canary.Namespace).Update(context.TODO(), cCopy, metav1.UpdateOptions{})
+		err = c.patchFinalizers(cCopy)
 		firstTry = false
 		return
 	})
@@ -210,4 +208,21 @@ func (c *Controller) removeFinalizer(canary *flaggerv1.Canary) error {
 		return fmt.Errorf("failed after retries: %w", err)
 	}
 	return nil
+}
+
+// Patch only metadata to avoid re-serializing the Canary spec. A merge patch
+// replaces the entire list, so use resourceVersion to detect concurrent writes.
+func (c *Controller) patchFinalizers(canary *flaggerv1.Canary) error {
+	patch, err := json.Marshal(map[string]any{
+		"metadata": map[string]any{
+			"resourceVersion": canary.ResourceVersion,
+			"finalizers":      canary.Finalizers,
+		},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = c.flaggerClient.FlaggerV1beta1().Canaries(canary.Namespace).Patch(
+		context.TODO(), canary.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+	return err
 }
